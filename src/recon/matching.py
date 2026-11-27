@@ -1,0 +1,123 @@
+"""Matching engine.
+
+Two passes:
+1. exact pass on ``trade_ref`` (both systems carry the same reference);
+2. economic pass on ``Trade.match_key`` for the leftovers, choosing the
+   candidate with the closest quantity, then the closest price.
+
+Every input trade ends up in exactly one ``ReconResult``.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass
+from decimal import Decimal
+
+from .models import BreakType, ReconResult, Source, Trade
+
+BPS = Decimal("0.0001")
+
+
+@dataclass(frozen=True)
+class Tolerances:
+    price_bps: Decimal = Decimal("0.5")  # half a basis point
+    quantity_abs: Decimal = Decimal("0")  # quantities must match exactly by default
+
+
+def _price_diff_bps(a: Decimal, b: Decimal) -> Decimal:
+    return (abs(a - b) / b) / BPS
+
+
+def compare(internal: Trade, external: Trade, tol: Tolerances) -> ReconResult:
+    """Compare two trades that were already paired."""
+    base = {"internal_ref": internal.trade_ref, "external_ref": external.trade_ref, "isin": internal.isin}
+
+    qty_diff = abs(internal.quantity - external.quantity)
+    if qty_diff > tol.quantity_abs:
+        return ReconResult(
+            status=BreakType.QUANTITY_BREAK,
+            details={"internal": str(internal.quantity), "external": str(external.quantity), "diff": str(qty_diff)},
+            **base,
+        )
+
+    diff_bps = _price_diff_bps(internal.price, external.price)
+    if diff_bps > tol.price_bps:
+        return ReconResult(
+            status=BreakType.PRICE_BREAK,
+            details={
+                "internal": str(internal.price),
+                "external": str(external.price),
+                "diff_bps": str(diff_bps.quantize(Decimal("0.01"))),
+            },
+            **base,
+        )
+
+    if internal.settlement_date != external.settlement_date:
+        return ReconResult(
+            status=BreakType.SETTLEMENT_DATE_BREAK,
+            details={
+                "internal": internal.settlement_date.isoformat(),
+                "external": external.settlement_date.isoformat(),
+            },
+            **base,
+        )
+
+    return ReconResult(status=BreakType.MATCHED, **base)
+
+
+def reconcile(trades: Iterable[Trade], tol: Tolerances | None = None) -> list[ReconResult]:
+    tol = tol or Tolerances()
+    results: list[ReconResult] = []
+
+    internal: dict[str, Trade] = {}
+    external: dict[str, Trade] = {}
+    for t in trades:
+        book = internal if t.source is Source.INTERNAL else external
+        if t.trade_ref in book:
+            results.append(
+                ReconResult(
+                    status=BreakType.DUPLICATE,
+                    internal_ref=t.trade_ref if t.source is Source.INTERNAL else None,
+                    external_ref=t.trade_ref if t.source is Source.EXTERNAL else None,
+                    isin=t.isin,
+                    details={"source": t.source.value},
+                )
+            )
+            continue
+        book[t.trade_ref] = t
+
+    # Pass 1: same reference on both sides.
+    for ref in sorted(set(internal) & set(external)):
+        results.append(compare(internal.pop(ref), external.pop(ref), tol))
+
+    # Pass 2: economic key.
+    candidates: dict[tuple, list[Trade]] = defaultdict(list)
+    for t in external.values():
+        candidates[t.match_key].append(t)
+
+    for ref in sorted(internal):
+        trade = internal[ref]
+        pool = candidates.get(trade.match_key, [])
+        if not pool:
+            results.append(ReconResult(status=BreakType.MISSING_EXTERNAL, internal_ref=ref, isin=trade.isin))
+            continue
+        best = min(pool, key=lambda e: (abs(e.quantity - trade.quantity), abs(e.price - trade.price), e.trade_ref))
+        pool.remove(best)
+        results.append(compare(trade, best, tol))
+
+    for pool in candidates.values():
+        for leftover in sorted(pool, key=lambda e: e.trade_ref):
+            results.append(
+                ReconResult(status=BreakType.MISSING_INTERNAL, external_ref=leftover.trade_ref, isin=leftover.isin)
+            )
+
+    return results
+
+
+def summarize(results: Iterable[ReconResult]) -> dict[str, int]:
+    summary: dict[str, int] = {b.value: 0 for b in BreakType}
+    for r in results:
+        summary[r.status.value] += 1
+    return summary
