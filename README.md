@@ -4,6 +4,8 @@ Reconciles **internal trade bookings** against **broker/custodian confirmations*
 
 This is the kind of daily control that capital-markets operations teams run before settlement: "does what we booked match what the street says we did?"
 
+> **Article series:** A [5-part technical series](https://narditech.com/articles/#trade-recon) on narditech.com walks through this project. Start with [Part 1: what a trade reconciliation actually has to catch](https://narditech.com/articles/trade-recon-1-the-business-problem/).
+
 ```
  trades.internal ─┐                      ┌─► POST /recon/{date} ─► summary
                   ├─► consumer ─► store ─┤
