@@ -14,6 +14,8 @@ This is the kind of daily control that capital-markets operations teams run befo
                                             GET  /audit/verify  (hash chain check)
 ```
 
+The diagram is the target design. Today the store is in memory, one per process; see [Run it](#run-it).
+
 ## What it does
 
 **Matching engine** (`src/recon/matching.py`)
@@ -61,6 +63,8 @@ Full stack (Redpanda + Postgres + API + consumer):
 docker compose up --build
 python scripts/produce_sample.py   # one messy trading day: a price break, a missing confirm, a DLQ message
 ```
+
+Each process keeps its trades in its own memory: `ReconService()` uses the in-memory stores, and nothing reads `DATABASE_URL` yet. So the consumer validates and stores what comes from Kafka, but the API container does not see it. Load trades into the API with `POST /trades`, as below. Sharing one store takes a Postgres implementation of the repository and audit protocols; the schema it would use is in `migrations/`.
 
 Quick API tour:
 
