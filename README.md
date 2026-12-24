@@ -18,7 +18,7 @@ This is the kind of daily control that capital-markets operations teams run befo
 
 **Matching engine** (`src/recon/matching.py`)
 
-1. *Reference pass*: both sides carry the same `trade_ref`.
+1. *Reference pass*: both sides carry the same `trade_ref`. The reference only pairs them: instrument, side, counterparty, trade date and currency still have to agree.
 2. *Economic pass*: references differ, so pair on `(ISIN, side, counterparty, trade date, currency)` and pick the closest quantity, then the closest price.
 
 Every input trade ends up in exactly one result:
@@ -26,6 +26,7 @@ Every input trade ends up in exactly one result:
 | Status | Meaning |
 |---|---|
 | `MATCHED` | quantity equal, price within tolerance (default 0.5 bp), same settlement date |
+| `TERMS_BREAK` | same reference, but instrument, side, counterparty, trade date or currency differ |
 | `PRICE_BREAK` | price differs beyond tolerance (difference reported in bps) |
 | `QUANTITY_BREAK` | quantities differ |
 | `SETTLEMENT_DATE_BREAK` | economics agree, settlement dates do not |
@@ -51,7 +52,7 @@ Every input trade ends up in exactly one result:
 
 ```bash
 pip install -e ".[dev]"
-pytest                      # 30 tests, fails below 90% coverage
+pytest                      # fails below 90% coverage
 uvicorn recon.api:app --reload
 ```
 

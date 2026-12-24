@@ -1,8 +1,10 @@
 from datetime import date
 from decimal import Decimal
 
+import pytest
+
 from recon.matching import Tolerances, reconcile, summarize
-from recon.models import BreakType, Source
+from recon.models import BreakType, Side, Source
 
 
 def statuses(results):
@@ -95,3 +97,24 @@ def test_summary_counts_every_status(make_trade):
     summary = summarize(reconcile([make_trade(), make_trade(source=Source.EXTERNAL)]))
     assert summary["MATCHED"] == 1
     assert set(summary) == {b.value for b in BreakType}
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "detail"),
+    [
+        ("isin", "US5949181045", "internal=US0378331005 external=US5949181045"),
+        ("side", Side.SELL, "internal=BUY external=SELL"),
+        ("counterparty", "BROKER-B", "internal=BROKER-A external=BROKER-B"),
+        ("currency", "EUR", "internal=USD external=EUR"),
+        ("trade_date", date(2026, 11, 25), "internal=2026-11-26 external=2026-11-25"),
+    ],
+)
+def test_same_reference_with_different_terms_is_a_break(make_trade, field, value, detail):
+    results = reconcile([make_trade(), make_trade(source=Source.EXTERNAL, **{field: value})])
+    assert statuses(results) == [BreakType.TERMS_BREAK]
+    assert results[0].details == {field: detail}
+
+
+def test_same_reference_ignores_counterparty_case(make_trade):
+    results = reconcile([make_trade(), make_trade(source=Source.EXTERNAL, counterparty="broker-a")])
+    assert statuses(results) == [BreakType.MATCHED]
