@@ -74,6 +74,7 @@ class Trade(BaseModel):
 
 class BreakType(StrEnum):
     MATCHED = "MATCHED"
+    TERMS_BREAK = "TERMS_BREAK"  # same reference, different instrument, side, counterparty, date or currency
     PRICE_BREAK = "PRICE_BREAK"
     QUANTITY_BREAK = "QUANTITY_BREAK"
     SETTLEMENT_DATE_BREAK = "SETTLEMENT_DATE_BREAK"

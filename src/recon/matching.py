@@ -5,6 +5,10 @@ Two passes:
 2. economic pass on ``Trade.match_key`` for the leftovers, choosing the
    candidate with the closest quantity, then the closest price.
 
+A shared reference only says the two records *claim* to be the same trade.
+``compare`` still checks that instrument, side, counterparty and currency agree
+before it looks at quantity, price and settlement date.
+
 Every input trade ends up in exactly one ``ReconResult``.
 """
 
@@ -30,9 +34,26 @@ def _price_diff_bps(a: Decimal, b: Decimal) -> Decimal:
     return (abs(a - b) / b) / BPS
 
 
+def _term_mismatches(internal: Trade, external: Trade) -> dict[str, str]:
+    """Fields that define *which* trade this is, where the two sides disagree."""
+    pairs = {
+        "isin": (internal.isin, external.isin),
+        "side": (internal.side.value, external.side.value),
+        "counterparty": (internal.counterparty.upper(), external.counterparty.upper()),
+        "trade_date": (internal.trade_date.isoformat(), external.trade_date.isoformat()),
+        "currency": (internal.currency, external.currency),
+    }
+    return {name: f"internal={ours} external={theirs}" for name, (ours, theirs) in pairs.items() if ours != theirs}
+
+
 def compare(internal: Trade, external: Trade, tol: Tolerances) -> ReconResult:
     """Compare two trades that were already paired."""
     base = {"internal_ref": internal.trade_ref, "external_ref": external.trade_ref, "isin": internal.isin}
+
+    # Pass 2 pairs on these fields, so this can only fire on a shared reference.
+    mismatches = _term_mismatches(internal, external)
+    if mismatches:
+        return ReconResult(status=BreakType.TERMS_BREAK, details=mismatches, **base)
 
     qty_diff = abs(internal.quantity - external.quantity)
     if qty_diff > tol.quantity_abs:
