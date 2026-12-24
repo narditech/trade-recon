@@ -1,4 +1,7 @@
 from dataclasses import replace
+from datetime import UTC, datetime
+
+import pytest
 
 from recon.audit import GENESIS, AuditLog
 
@@ -20,6 +23,18 @@ def test_tampering_with_payload_is_detected():
     entries = log.store._entries
     entries[0] = replace(entries[0], payload={"amount": "999"})
     assert log.verify() == (False, 1)
+
+
+@pytest.mark.parametrize("change", [{"recorded_at": datetime(2000, 1, 1, tzinfo=UTC)}, {"seq": 99}])
+def test_tampering_with_timestamp_or_sequence_is_detected(change):
+    log = AuditLog()
+    log.record("x", {"n": 1})
+    log.record("y", {"n": 2})
+    entries = log.store._entries
+    entries[0] = replace(entries[0], **change)
+    ok, first_bad = log.verify()
+    assert not ok
+    assert first_bad == entries[0].seq
 
 
 def test_deleting_an_entry_is_detected():

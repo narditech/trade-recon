@@ -40,8 +40,8 @@ Every input trade ends up in exactly one result:
 - ISINs are validated; settlement can't precede the trade date.
 
 **Audit trail** (`src/recon/audit.py`)
-- Append-only, each entry hashes `previous hash + canonical JSON`.
-- Editing or deleting any past entry breaks the chain; `GET /audit/verify` returns the first bad sequence number.
+- Append-only, each entry hashes `previous hash + canonical JSON` of its sequence number, timestamp, event and payload.
+- Editing any field of a past entry, or deleting one from the middle, breaks the chain; `GET /audit/verify` returns the first bad sequence number. Dropping the newest entries is not detectable from the log alone: that needs the latest hash anchored elsewhere.
 - In Postgres, a trigger blocks `UPDATE`/`DELETE` on `audit_log` (`migrations/001_schema.sql`).
 
 **Ingestion** (`src/recon/consumer.py`)
