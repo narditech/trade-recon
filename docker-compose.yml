@@ -3,8 +3,10 @@ services:
     image: redpandadata/redpanda:v24.2.7
     command:
       - redpanda start --overprovisioned --smp 1 --memory 512M --reserve-memory 0M
-      - --kafka-addr PLAINTEXT://0.0.0.0:9092 --advertise-kafka-addr PLAINTEXT://redpanda:9092
-    ports: ["9092:9092"]
+      # Containers connect to redpanda:9092; programs on the host to localhost:9092 (mapped to 19092).
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:9092
+    ports: ["9092:19092"]
     healthcheck:
       test: ["CMD", "rpk", "cluster", "health"]
       interval: 5s
