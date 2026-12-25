@@ -11,6 +11,7 @@ from .models import ReconResult, Trade
 from .store import (
     IngestStatus,
     InMemoryTradeRepository,
+    KafkaOffset,
     TradeRepository,
     duplicate_details,
     duplicate_result,
@@ -39,8 +40,8 @@ class ReconService:
         self.tolerances = tolerances or Tolerances()
         self.last_results: dict[date, list[ReconResult]] = {}
 
-    def ingest(self, trade: Trade) -> IngestStatus:
-        status = self.repo.add(trade)
+    def ingest(self, trade: Trade, offset: KafkaOffset | None = None) -> IngestStatus:
+        status = self.repo.add(trade, offset)
         payload: dict[str, object] = {
             "source": trade.source.value,
             "trade_ref": trade.trade_ref,

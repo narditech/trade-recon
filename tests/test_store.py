@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -8,10 +9,11 @@ from uuid import uuid4
 
 import pytest
 
+from recon.consumer import handle_record
 from recon.models import BreakType, Source
 from recon.service import ReconService, service_from_env
 from recon.sql_store import SqlTradeRepository, is_unique_violation, parse_database_url
-from recon.store import IngestStatus, InMemoryTradeRepository
+from recon.store import IngestStatus, InMemoryTradeRepository, KafkaOffset, OffsetAlreadyConsumed
 
 TRADE_DATE = date(2026, 11, 26)
 POSTGRES_URL = os.getenv("TRADE_RECON_POSTGRES_URL", "postgresql://recon:recon@127.0.0.1:5432/recon")
@@ -221,18 +223,69 @@ def test_sqlite_concurrent_inserts_yield_one_accept(tmp_path, make_trade):
     assert outcomes.count(IngestStatus.DUPLICATE) == 7
 
 
-def test_sqlite_offset_is_idempotent_across_restart(tmp_path):
+def test_sqlite_offset_is_idempotent_across_restart(tmp_path, make_trade):
     url = _sqlite_url(tmp_path)
+    at = KafkaOffset("trades.internal", 0, 42)
     repo = SqlTradeRepository.from_url(url)
-    assert repo.mark_consumed("trades.internal", 0, 42) is True
-    assert repo.already_consumed("trades.internal", 0, 42) is True
-    assert repo.mark_consumed("trades.internal", 0, 42) is False
+    assert repo.add(make_trade(), at) is IngestStatus.ACCEPTED
     repo.close()
 
     repo2 = SqlTradeRepository.from_url(url)
-    assert repo2.already_consumed("trades.internal", 0, 42) is True
-    assert repo2.mark_consumed("trades.internal", 0, 42) is False
+    assert repo2.already_consumed(*at) is True
+    with pytest.raises(OffsetAlreadyConsumed):
+        repo2.add(make_trade(), at)
+    assert repo2.duplicates_by_trade_date(make_trade().trade_date) == []
     repo2.close()
+
+
+def test_sqlite_threads_sharing_one_repository_lose_nothing(tmp_path, make_trade):
+    """The API's worker threads share one connection. A duplicate in one thread
+    must not roll back a trade another thread was told is ACCEPTED."""
+    url = _sqlite_url(tmp_path)
+    repo = SqlTradeRepository.from_url(url)
+    repo.add(make_trade(trade_ref="DUP"))
+    refs = ["DUP" if i % 2 else f"N-{i}" for i in range(200)]
+    with ThreadPoolExecutor(16) as pool:
+        statuses = list(pool.map(lambda ref: repo.add(make_trade(trade_ref=ref)), refs))
+    repo.close()
+
+    accepted = {ref for ref, status in zip(refs, statuses, strict=True) if status is IngestStatus.ACCEPTED}
+    assert accepted == {ref for ref in refs if ref != "DUP"}
+    reopened = SqlTradeRepository.from_url(url)
+    day = make_trade().trade_date
+    assert {t.trade_ref for t in reopened.by_trade_date(day)} == accepted | {"DUP"}
+    assert len(reopened.duplicates_by_trade_date(day)) == 100
+    reopened.close()
+
+
+def test_sqlite_trade_and_offset_are_stored_together(tmp_path, make_trade, monkeypatch):
+    """A failure after the offset insert leaves neither row behind."""
+    repo = SqlTradeRepository.from_url(_sqlite_url(tmp_path))
+    at = KafkaOffset("trades.internal", 0, 7)
+    insert = repo._insert_unique
+
+    def crash_on_trade(sql, params):
+        if "INTO trades" in sql:
+            raise RuntimeError("process died")
+        return insert(sql, params)
+
+    monkeypatch.setattr(repo, "_insert_unique", crash_on_trade)
+    with pytest.raises(RuntimeError):
+        repo.add(make_trade(), at)
+    monkeypatch.undo()
+    assert repo.already_consumed(*at) is False
+    assert repo.add(make_trade(), at) is IngestStatus.ACCEPTED
+    repo.close()
+
+
+def test_consumer_ignores_a_record_stored_between_check_and_insert(make_trade, monkeypatch):
+    service = ReconService()
+    raw = make_trade().model_dump_json().encode()
+    where = {"topic": "trades.internal", "partition": 0, "offset": 1}
+    assert handle_record(service, raw, **where) == (True, None)
+    monkeypatch.setattr(service.repo, "already_consumed", lambda *_: False)
+    assert handle_record(service, raw, **where) == (True, None)
+    assert service.repo.duplicates_by_trade_date(make_trade().trade_date) == []
 
 
 def test_service_from_env_uses_sqlite_when_database_url_set(tmp_path, monkeypatch, make_trade):
@@ -260,8 +313,10 @@ def test_in_memory_get_and_repeat_offset(make_trade):
     assert repo.get(trade.source, trade.trade_ref) is None
     repo.add(trade)
     assert repo.get(trade.source, trade.trade_ref) == trade
-    assert repo.mark_consumed("trades.internal", 0, 1) is True
-    assert repo.mark_consumed("trades.internal", 0, 1) is False
+    at = KafkaOffset("trades.internal", 0, 1)
+    repo.add(make_trade(trade_ref="T-2"), at)
+    with pytest.raises(OffsetAlreadyConsumed):
+        repo.add(make_trade(trade_ref="T-3"), at)
 
 
 def test_sqlite_memory_url_round_trip(make_trade):
@@ -382,13 +437,28 @@ def test_postgres_concurrent_unique_constraint(make_trade):
 
 
 @requires_postgres
-def test_postgres_offset_unique_constraint():
+def test_postgres_offset_is_stored_with_the_trade(make_trade):
+    at = KafkaOffset("trades.internal", 1, uuid4().int % 1_000_000_000)
     repo = SqlTradeRepository.from_url(POSTGRES_URL)
     _truncate_postgres(repo)
-    offset = uuid4().int % 1_000_000_000
-    assert repo.mark_consumed("trades.internal", 1, offset) is True
+    assert repo.add(make_trade(), at) is IngestStatus.ACCEPTED
     repo.close()
     repo2 = SqlTradeRepository.from_url(POSTGRES_URL)
-    assert repo2.already_consumed("trades.internal", 1, offset) is True
-    assert repo2.mark_consumed("trades.internal", 1, offset) is False
+    assert repo2.already_consumed(*at) is True
+    with pytest.raises(OffsetAlreadyConsumed):
+        repo2.add(make_trade(), at)
     repo2.close()
+
+
+@requires_postgres
+def test_postgres_database_from_before_the_constraint_gets_it(make_trade):
+    """IF NOT EXISTS keeps an old trades table as it is, so the adapter must add UNIQUE."""
+    repo = SqlTradeRepository.from_url(POSTGRES_URL)
+    _truncate_postgres(repo)
+    repo._execute("ALTER TABLE trades DROP CONSTRAINT IF EXISTS trades_source_trade_ref_key")
+    repo.close()
+
+    upgraded = SqlTradeRepository.from_url(POSTGRES_URL)
+    assert upgraded.add(make_trade()) is IngestStatus.ACCEPTED
+    assert upgraded.add(make_trade()) is IngestStatus.DUPLICATE
+    upgraded.close()

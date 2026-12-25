@@ -75,6 +75,8 @@ When a redelivered trade hits `UNIQUE (source, trade_ref)`, the adapter catches 
 
 A redelivery is not always a byte-for-byte copy. The same `(source, trade_ref)` can arrive again with a different price, quantity or other terms. That second payload is stored in `trade_duplicates`, compared with the persisted original, and the differing fields are written into the `DUPLICATE` details and the `trade.duplicate` audit event (`stored=… incoming=…`). The original booking is left unchanged. Nothing about the conflict is dropped.
 
+The consumer stores the trade and its Kafka offset in one transaction. If the process dies before that commit, neither exists and the redelivered record is processed as new; after it, the record is ignored. Each process uses one database connection, and a lock serializes the API's worker threads on it.
+
 The matcher itself still takes an iterable of `Trade` objects and has no database driver. When it sees a repeated reference in that iterable, it records the same field discrepancies. Duplicate rows kept by the store are appended as `DUPLICATE` results after `reconcile()`.
 
 Honest limits:

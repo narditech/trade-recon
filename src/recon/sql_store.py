@@ -8,6 +8,9 @@ to the caller and the original row is left untouched so matching cannot double-c
 from __future__ import annotations
 
 import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -15,11 +18,13 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .models import Side, Source, Trade
-from .store import IngestStatus
+from .store import IngestStatus, KafkaOffset, OffsetAlreadyConsumed
 
 _TRADE_COLUMNS = (
     "source, trade_ref, isin, side, quantity, price, currency, counterparty, trade_date, settlement_date, executed_at"
 )
+
+_INSERT_OFFSET = 'INSERT INTO consumed_offsets (topic, partition, "offset") VALUES (?, ?, ?)'
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -205,6 +210,10 @@ class SqlTradeRepository:
     def __init__(self, connection: Any, dialect: str) -> None:
         self._conn = connection
         self.dialect = dialect
+        # FastAPI runs sync endpoints in a thread pool and they all share this
+        # connection. Without the lock, one thread's rollback discards another
+        # thread's insert after its caller was already told ACCEPTED.
+        self._lock = threading.RLock()
         self._apply_schema()
 
     @classmethod
@@ -239,47 +248,84 @@ class SqlTradeRepository:
             return sql
         return sql.replace("?", "%s")
 
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """Hold the connection and commit everything inside, or nothing."""
+        with self._lock:
+            if self.dialect == "sqlite":
+                try:
+                    yield
+                    self._conn.commit()
+                except BaseException:
+                    self._conn.rollback()
+                    raise
+            else:
+                with self._conn.transaction():
+                    yield
+
+    def _insert_unique(self, sql: str, params: tuple[Any, ...]) -> bool:
+        """Insert one row. False when a UNIQUE constraint refuses it.
+
+        PostgreSQL aborts the transaction on a violation, so the insert gets a
+        savepoint. SQLite undoes only the failed statement.
+        """
+        try:
+            if self.dialect == "sqlite":
+                self._execute(sql, params)
+            else:
+                with self._conn.transaction():
+                    self._execute(sql, params)
+        except Exception as exc:
+            if not is_unique_violation(exc):
+                raise
+            return False
+        return True
+
     def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
         cur = self._conn.cursor()
         cur.execute(self._q(sql), params)
         return cur
 
+    def _query(self, sql: str, params: tuple[Any, ...]) -> list[Any]:
+        with self._lock:
+            return self._execute(sql, params).fetchall()
+
     def _apply_schema(self) -> None:
-        script = SQLITE_SCHEMA if self.dialect == "sqlite" else POSTGRES_SCHEMA
         if self.dialect == "sqlite":
-            self._conn.executescript(script)
-            self._conn.commit()
+            with self._lock:
+                self._conn.executescript(SQLITE_SCHEMA)
+                self._conn.commit()
             return
-        with self._conn.cursor() as cur:
-            for statement in script.split(";"):
+        with self._transaction():
+            for statement in POSTGRES_SCHEMA.split(";"):
                 stmt = statement.strip()
                 if stmt:
-                    cur.execute(stmt)
+                    self._execute(stmt)
+            # A database created before UNIQUE (source, trade_ref) existed keeps
+            # its old table, because of IF NOT EXISTS, and would accept every
+            # redelivery. Add the constraint; it fails loudly on existing copies.
+            has_unique = self._execute(
+                "SELECT 1 FROM pg_constraint WHERE conrelid = 'trades'::regclass AND contype = 'u'"
+            ).fetchone()
+            if has_unique is None:
+                self._execute("ALTER TABLE trades ADD UNIQUE (source, trade_ref)")
 
-    def add(self, trade: Trade) -> IngestStatus:
-        insert = f"INSERT INTO trades ({_TRADE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        try:
-            self._execute(insert, _trade_params(trade))
-            if self.dialect == "sqlite":
-                self._conn.commit()
-            return IngestStatus.ACCEPTED
-        except Exception as exc:
-            if not is_unique_violation(exc):
-                raise
-            if self.dialect == "sqlite":
-                self._conn.rollback()
-            dup = f"INSERT INTO trade_duplicates ({_TRADE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            self._execute(dup, _trade_params(trade))
-            if self.dialect == "sqlite":
-                self._conn.commit()
+    def add(self, trade: Trade, offset: KafkaOffset | None = None) -> IngestStatus:
+        values = f"({_TRADE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        with self._transaction():
+            if offset is not None and not self._insert_unique(_INSERT_OFFSET, offset):
+                raise OffsetAlreadyConsumed(offset)
+            if self._insert_unique(f"INSERT INTO trades {values}", _trade_params(trade)):
+                return IngestStatus.ACCEPTED
+            self._execute(f"INSERT INTO trade_duplicates {values}", _trade_params(trade))
             return IngestStatus.DUPLICATE
 
     def get(self, source: Source, trade_ref: str) -> Trade | None:
-        cur = self._execute(
+        rows = self._query(
             f"SELECT {_TRADE_COLUMNS} FROM trades WHERE source = ? AND trade_ref = ?",
             (source.value, trade_ref),
         )
-        row = cur.fetchone()
+        row = rows[0] if rows else None
         return _row_to_trade(row) if row is not None else None
 
     def by_trade_date(self, trade_date: date) -> list[Trade]:
@@ -290,40 +336,23 @@ class SqlTradeRepository:
         # it on the original day's reconciliation so the discrepancy is not hidden.
         cols = ", ".join(f"d.{name.strip()}" for name in _TRADE_COLUMNS.split(","))
         date_param: Any = trade_date.isoformat() if self.dialect == "sqlite" else trade_date
-        cur = self._execute(
+        rows = self._query(
             f"SELECT {cols} FROM trade_duplicates d "
             "JOIN trades t ON t.source = d.source AND t.trade_ref = d.trade_ref "
             "WHERE d.trade_date = ? OR t.trade_date = ? ORDER BY d.id",
             (date_param, date_param),
         )
-        return [_row_to_trade(row) for row in cur.fetchall()]
+        return [_row_to_trade(row) for row in rows]
 
     def _load(self, table: str, trade_date: date) -> list[Trade]:
         sql = f"SELECT {_TRADE_COLUMNS} FROM {table} WHERE trade_date = ? ORDER BY id"
         date_param: Any = trade_date.isoformat() if self.dialect == "sqlite" else trade_date
-        cur = self._execute(sql, (date_param,))
-        rows = cur.fetchall()
-        return [_row_to_trade(row) for row in rows]
+        return [_row_to_trade(row) for row in self._query(sql, (date_param,))]
 
     def already_consumed(self, topic: str, partition: int, offset: int) -> bool:
-        cur = self._execute(
-            'SELECT 1 FROM consumed_offsets WHERE topic = ? AND partition = ? AND "offset" = ?',
-            (topic, partition, offset),
-        )
-        return cur.fetchone() is not None
-
-    def mark_consumed(self, topic: str, partition: int, offset: int) -> bool:
-        try:
-            self._execute(
-                'INSERT INTO consumed_offsets (topic, partition, "offset") VALUES (?, ?, ?)',
+        return bool(
+            self._query(
+                'SELECT 1 FROM consumed_offsets WHERE topic = ? AND partition = ? AND "offset" = ?',
                 (topic, partition, offset),
             )
-            if self.dialect == "sqlite":
-                self._conn.commit()
-            return True
-        except Exception as exc:
-            if not is_unique_violation(exc):
-                raise
-            if self.dialect == "sqlite":
-                self._conn.rollback()
-            return False
+        )

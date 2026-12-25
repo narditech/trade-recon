@@ -7,9 +7,10 @@ a process restart, while the in-memory adapter remains the default for tests.
 
 from __future__ import annotations
 
+import threading
 from datetime import date
 from enum import StrEnum
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 from .matching import field_discrepancies
 from .models import BreakType, ReconResult, Source, Trade
@@ -20,13 +21,24 @@ class IngestStatus(StrEnum):
     DUPLICATE = "DUPLICATE"
 
 
+class KafkaOffset(NamedTuple):
+    """Where a trade was read from. Stored in the same transaction as the trade."""
+
+    topic: str
+    partition: int
+    offset: int
+
+
+class OffsetAlreadyConsumed(Exception):
+    """The record at this offset was stored before, so nothing was written."""
+
+
 class TradeRepository(Protocol):
-    def add(self, trade: Trade) -> IngestStatus: ...
+    def add(self, trade: Trade, offset: KafkaOffset | None = None) -> IngestStatus: ...
     def get(self, source: Source, trade_ref: str) -> Trade | None: ...
     def by_trade_date(self, trade_date: date) -> list[Trade]: ...
     def duplicates_by_trade_date(self, trade_date: date) -> list[Trade]: ...
     def already_consumed(self, topic: str, partition: int, offset: int) -> bool: ...
-    def mark_consumed(self, topic: str, partition: int, offset: int) -> bool: ...
 
 
 def trade_snapshot(trade: Trade) -> dict[str, str]:
@@ -73,8 +85,17 @@ class InMemoryTradeRepository:
         self._keys: set[tuple[Source, str]] = set()
         self._duplicates: list[Trade] = []
         self._offsets: set[tuple[str, int, int]] = set()
+        self._lock = threading.Lock()
 
-    def add(self, trade: Trade) -> IngestStatus:
+    def add(self, trade: Trade, offset: KafkaOffset | None = None) -> IngestStatus:
+        with self._lock:
+            if offset is not None:
+                if offset in self._offsets:
+                    raise OffsetAlreadyConsumed(offset)
+                self._offsets.add(offset)
+            return self._store(trade)
+
+    def _store(self, trade: Trade) -> IngestStatus:
         key = (trade.source, trade.trade_ref)
         if key in self._keys:
             self._duplicates.append(trade)
@@ -103,10 +124,3 @@ class InMemoryTradeRepository:
 
     def already_consumed(self, topic: str, partition: int, offset: int) -> bool:
         return (topic, partition, offset) in self._offsets
-
-    def mark_consumed(self, topic: str, partition: int, offset: int) -> bool:
-        key = (topic, partition, offset)
-        if key in self._offsets:
-            return False
-        self._offsets.add(key)
-        return True
