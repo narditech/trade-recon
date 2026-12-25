@@ -4,7 +4,9 @@ Messages that fail validation go to a dead-letter topic with the error, so a
 bad record never blocks the partition. Offsets are committed only after the
 trade is stored (at-least-once). A redelivered trade hits ``UNIQUE (source,
 trade_ref)`` and is classified ``DUPLICATE``; a redelivered Kafka record whose
-``(topic, partition, offset)`` was already stored is ignored.
+``(topic, partition, offset)`` was already stored is ignored. The trade and its
+offset are written in one transaction, so there is no moment where a crash
+leaves one without the other.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from pydantic import ValidationError
 
 from .models import Trade
 from .service import ReconService, service_from_env
+from .store import KafkaOffset, OffsetAlreadyConsumed
 
 log = logging.getLogger("recon.consumer")
 
@@ -25,13 +28,16 @@ TOPICS = ("trades.internal", "trades.external")
 DLQ = "trades.dlq"
 
 
-def handle_message(service: ReconService, raw: bytes) -> tuple[bool, str | None]:
-    """Process one message. Returns (ok, error). Pure function, easy to test."""
+def handle_message(service: ReconService, raw: bytes, offset: KafkaOffset | None = None) -> tuple[bool, str | None]:
+    """Process one message. Returns (ok, error). Easy to test: no broker needed."""
     try:
         trade = Trade.model_validate_json(raw)
     except ValidationError as exc:
         return False, exc.json()
-    service.ingest(trade)
+    try:
+        service.ingest(trade, offset)
+    except OffsetAlreadyConsumed:
+        log.info("record already stored, ignoring: %s", offset)
     return True, None
 
 
@@ -44,13 +50,11 @@ def handle_record(
     offset: int | None = None,
 ) -> tuple[bool, str | None]:
     """Handle a Kafka record, skipping offsets already stored after a previous commit."""
-    if topic is not None and partition is not None and offset is not None:
-        if service.repo.already_consumed(topic, partition, offset):
-            return True, None
-    ok, error = handle_message(service, raw)
-    if ok and topic is not None and partition is not None and offset is not None:
-        service.repo.mark_consumed(topic, partition, offset)
-    return ok, error
+    if topic is None or partition is None or offset is None:
+        return handle_message(service, raw)
+    if service.repo.already_consumed(topic, partition, offset):
+        return True, None
+    return handle_message(service, raw, KafkaOffset(topic, partition, offset))
 
 
 async def run(service: ReconService) -> None:  # pragma: no cover - needs a broker
