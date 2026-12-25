@@ -38,13 +38,15 @@ CREATE TABLE trade_duplicates (
 );
 CREATE INDEX trade_duplicates_by_date ON trade_duplicates (trade_date, source);
 
--- Kafka consumer idempotency: the same (topic, partition, offset) is recorded once.
+-- Kafka consumer idempotency: the same record is stored once. A new cluster starts
+-- again at offset 0, so the hash of the record's bytes is part of its identity.
 CREATE TABLE consumed_offsets (
     topic           TEXT        NOT NULL,
     partition       INTEGER     NOT NULL,
     "offset"        BIGINT      NOT NULL,
+    payload_sha256  TEXT        NOT NULL DEFAULT '',
     consumed_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (topic, partition, "offset")
+    UNIQUE (topic, partition, "offset", payload_sha256)
 );
 
 -- Append-only audit log: hash-chained, no UPDATE/DELETE allowed.

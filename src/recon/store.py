@@ -22,15 +22,21 @@ class IngestStatus(StrEnum):
 
 
 class KafkaOffset(NamedTuple):
-    """Where a trade was read from. Stored in the same transaction as the trade."""
+    """Which Kafka record a trade came from. Stored in the same transaction as the trade.
+
+    A position alone does not identify a record: a new cluster, or a recreated
+    topic, counts from zero again. The hash of the record's bytes tells a
+    redelivery from a different record that landed on the same position.
+    """
 
     topic: str
     partition: int
     offset: int
+    payload_sha256: str
 
 
 class OffsetAlreadyConsumed(Exception):
-    """The record at this offset was stored before, so nothing was written."""
+    """This same record was stored before, so nothing was written."""
 
 
 class TradeRepository(Protocol):
@@ -38,7 +44,7 @@ class TradeRepository(Protocol):
     def get(self, source: Source, trade_ref: str) -> Trade | None: ...
     def by_trade_date(self, trade_date: date) -> list[Trade]: ...
     def duplicates_by_trade_date(self, trade_date: date) -> list[Trade]: ...
-    def already_consumed(self, topic: str, partition: int, offset: int) -> bool: ...
+    def already_consumed(self, at: KafkaOffset) -> bool: ...
 
 
 def trade_snapshot(trade: Trade) -> dict[str, str]:
@@ -84,7 +90,7 @@ class InMemoryTradeRepository:
         self._trades: list[Trade] = []
         self._keys: set[tuple[Source, str]] = set()
         self._duplicates: list[Trade] = []
-        self._offsets: set[tuple[str, int, int]] = set()
+        self._offsets: set[KafkaOffset] = set()
         self._lock = threading.Lock()
 
     def add(self, trade: Trade, offset: KafkaOffset | None = None) -> IngestStatus:
@@ -122,5 +128,5 @@ class InMemoryTradeRepository:
                 visible.append(trade)
         return visible
 
-    def already_consumed(self, topic: str, partition: int, offset: int) -> bool:
-        return (topic, partition, offset) in self._offsets
+    def already_consumed(self, at: KafkaOffset) -> bool:
+        return at in self._offsets

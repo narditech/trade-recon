@@ -3,15 +3,17 @@
 Messages that fail validation go to a dead-letter topic with the error, so a
 bad record never blocks the partition. Offsets are committed only after the
 trade is stored (at-least-once). A redelivered trade hits ``UNIQUE (source,
-trade_ref)`` and is classified ``DUPLICATE``; a redelivered Kafka record whose
-``(topic, partition, offset)`` was already stored is ignored. The trade and its
-offset are written in one transaction, so there is no moment where a crash
-leaves one without the other.
+trade_ref)`` and is classified ``DUPLICATE``; a redelivered Kafka record, with
+the same position and the same bytes as one already stored, is ignored. The
+position alone is not enough: a new cluster starts again at offset 0, and its
+records are new trades. The trade and its offset are written in one transaction,
+so there is no moment where a crash leaves one without the other.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -49,12 +51,13 @@ def handle_record(
     partition: int | None = None,
     offset: int | None = None,
 ) -> tuple[bool, str | None]:
-    """Handle a Kafka record, skipping offsets already stored after a previous commit."""
+    """Handle a Kafka record, skipping one that was already stored before its offset was committed."""
     if topic is None or partition is None or offset is None:
         return handle_message(service, raw)
-    if service.repo.already_consumed(topic, partition, offset):
+    at = KafkaOffset(topic, partition, offset, hashlib.sha256(raw).hexdigest())
+    if service.repo.already_consumed(at):
         return True, None
-    return handle_message(service, raw, KafkaOffset(topic, partition, offset))
+    return handle_message(service, raw, at)
 
 
 async def run(service: ReconService) -> None:  # pragma: no cover - needs a broker

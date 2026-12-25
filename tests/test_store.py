@@ -18,6 +18,7 @@ from recon.store import IngestStatus, InMemoryTradeRepository, KafkaOffset, Offs
 TRADE_DATE = date(2026, 11, 26)
 POSTGRES_URL = os.getenv("TRADE_RECON_POSTGRES_URL", "postgresql://recon:recon@127.0.0.1:5432/recon")
 ROOT = Path(__file__).resolve().parents[1]
+SHA = "ab" * 32
 
 
 def _sqlite_url(tmp_path: Path) -> str:
@@ -90,7 +91,7 @@ def test_migrations_enforce_source_trade_ref_and_offset_uniqueness():
     sqlite = (ROOT / "sql" / "sqlite_schema.sql").read_text()
     for ddl in (postgres, sqlite):
         assert "UNIQUE (source, trade_ref)" in ddl
-        assert 'UNIQUE (topic, partition, "offset")' in ddl
+        assert 'UNIQUE (topic, partition, "offset", payload_sha256)' in ddl
 
 
 def test_sqlite_duplicate_survives_process_restart(tmp_path, make_trade):
@@ -225,13 +226,13 @@ def test_sqlite_concurrent_inserts_yield_one_accept(tmp_path, make_trade):
 
 def test_sqlite_offset_is_idempotent_across_restart(tmp_path, make_trade):
     url = _sqlite_url(tmp_path)
-    at = KafkaOffset("trades.internal", 0, 42)
+    at = KafkaOffset("trades.internal", 0, 42, SHA)
     repo = SqlTradeRepository.from_url(url)
     assert repo.add(make_trade(), at) is IngestStatus.ACCEPTED
     repo.close()
 
     repo2 = SqlTradeRepository.from_url(url)
-    assert repo2.already_consumed(*at) is True
+    assert repo2.already_consumed(at) is True
     with pytest.raises(OffsetAlreadyConsumed):
         repo2.add(make_trade(), at)
     assert repo2.duplicates_by_trade_date(make_trade().trade_date) == []
@@ -261,7 +262,7 @@ def test_sqlite_threads_sharing_one_repository_lose_nothing(tmp_path, make_trade
 def test_sqlite_trade_and_offset_are_stored_together(tmp_path, make_trade, monkeypatch):
     """A failure after the offset insert leaves neither row behind."""
     repo = SqlTradeRepository.from_url(_sqlite_url(tmp_path))
-    at = KafkaOffset("trades.internal", 0, 7)
+    at = KafkaOffset("trades.internal", 0, 7, SHA)
     insert = repo._insert_unique
 
     def crash_on_trade(sql, params):
@@ -273,7 +274,7 @@ def test_sqlite_trade_and_offset_are_stored_together(tmp_path, make_trade, monke
     with pytest.raises(RuntimeError):
         repo.add(make_trade(), at)
     monkeypatch.undo()
-    assert repo.already_consumed(*at) is False
+    assert repo.already_consumed(at) is False
     assert repo.add(make_trade(), at) is IngestStatus.ACCEPTED
     repo.close()
 
@@ -313,7 +314,7 @@ def test_in_memory_get_and_repeat_offset(make_trade):
     assert repo.get(trade.source, trade.trade_ref) is None
     repo.add(trade)
     assert repo.get(trade.source, trade.trade_ref) == trade
-    at = KafkaOffset("trades.internal", 0, 1)
+    at = KafkaOffset("trades.internal", 0, 1, SHA)
     repo.add(make_trade(trade_ref="T-2"), at)
     with pytest.raises(OffsetAlreadyConsumed):
         repo.add(make_trade(trade_ref="T-3"), at)
@@ -438,13 +439,13 @@ def test_postgres_concurrent_unique_constraint(make_trade):
 
 @requires_postgres
 def test_postgres_offset_is_stored_with_the_trade(make_trade):
-    at = KafkaOffset("trades.internal", 1, uuid4().int % 1_000_000_000)
+    at = KafkaOffset("trades.internal", 1, uuid4().int % 1_000_000_000, SHA)
     repo = SqlTradeRepository.from_url(POSTGRES_URL)
     _truncate_postgres(repo)
     assert repo.add(make_trade(), at) is IngestStatus.ACCEPTED
     repo.close()
     repo2 = SqlTradeRepository.from_url(POSTGRES_URL)
-    assert repo2.already_consumed(*at) is True
+    assert repo2.already_consumed(at) is True
     with pytest.raises(OffsetAlreadyConsumed):
         repo2.add(make_trade(), at)
     repo2.close()
@@ -462,3 +463,85 @@ def test_postgres_database_from_before_the_constraint_gets_it(make_trade):
     assert upgraded.add(make_trade()) is IngestStatus.ACCEPTED
     assert upgraded.add(make_trade()) is IngestStatus.DUPLICATE
     upgraded.close()
+
+
+def _record(make_trade, ref: str) -> bytes:
+    return make_trade(ref=ref).model_dump_json().encode()
+
+
+def _downgrade_offsets(repo: SqlTradeRepository) -> None:
+    """Put back the table as it was before it knew which record an offset held."""
+    repo._execute("DROP TABLE consumed_offsets")
+    repo._execute(
+        'CREATE TABLE consumed_offsets (topic TEXT NOT NULL, partition INTEGER NOT NULL, "offset" BIGINT NOT NULL, '
+        'consumed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE (topic, partition, "offset"))'
+    )
+    repo._execute("INSERT INTO consumed_offsets (topic, partition, \"offset\") VALUES ('trades.internal', 0, 0)")
+    if repo.dialect == "sqlite":
+        repo._conn.commit()
+
+
+def _check_new_cluster(url: str, make_trade) -> None:
+    where = {"topic": "trades.internal", "partition": 0, "offset": 0}
+    svc, repo = _open_sql(url)
+    assert handle_record(svc, _record(make_trade, "OLD"), **where) == (True, None)
+    repo.close()
+
+    # Same database, new cluster: offset 0 is now another record.
+    svc, repo = _open_sql(url)
+    assert handle_record(svc, _record(make_trade, "NEW"), **where) == (True, None)
+    # Redeliveries on either cluster are still ignored.
+    assert handle_record(svc, _record(make_trade, "NEW"), **where) == (True, None)
+    assert handle_record(svc, _record(make_trade, "OLD"), **where) == (True, None)
+    assert {t.trade_ref for t in repo.by_trade_date(TRADE_DATE)} == {"OLD", "NEW"}
+    assert repo.duplicates_by_trade_date(TRADE_DATE) == []
+    repo.close()
+
+
+def _check_upgrade(url: str, make_trade) -> None:
+    where = {"topic": "trades.internal", "partition": 0, "offset": 0}
+    svc, repo = _open_sql(url)
+    repo.add(make_trade(ref="OLD"))
+    _downgrade_offsets(repo)
+    repo.close()
+
+    upgraded, repo = _open_sql(url)
+    kept = repo._query('SELECT topic, partition, "offset" FROM consumed_offsets', ())
+    assert [tuple(dict(row).values()) for row in kept] == [("trades.internal", 0, 0)]
+    # The old row does not say which record it was, so it cannot hide this one.
+    assert handle_record(upgraded, _record(make_trade, "NEW"), **where) == (True, None)
+    # A redelivery from before the upgrade is reported instead of ignored. It is never lost.
+    assert handle_record(upgraded, _record(make_trade, "OLD"), **where) == (True, None)
+    assert {t.trade_ref for t in repo.by_trade_date(TRADE_DATE)} == {"OLD", "NEW"}
+    assert [t.trade_ref for t in repo.duplicates_by_trade_date(TRADE_DATE)] == ["OLD"]
+    repo.close()
+
+    # Opening it again must not run the upgrade twice.
+    again, repo = _open_sql(url)
+    assert handle_record(again, _record(make_trade, "NEW"), **where) == (True, None)
+    assert len(repo.duplicates_by_trade_date(TRADE_DATE)) == 1
+    repo.close()
+
+
+def test_sqlite_new_cluster_reusing_an_offset_does_not_lose_the_trade(tmp_path, make_trade):
+    _check_new_cluster(_sqlite_url(tmp_path), make_trade)
+
+
+def test_sqlite_offsets_table_without_the_record_hash_is_upgraded(tmp_path, make_trade):
+    _check_upgrade(_sqlite_url(tmp_path), make_trade)
+
+
+@requires_postgres
+def test_postgres_new_cluster_reusing_an_offset_does_not_lose_the_trade(make_trade):
+    _, repo = _open_sql(POSTGRES_URL)
+    _truncate_postgres(repo)
+    repo.close()
+    _check_new_cluster(POSTGRES_URL, make_trade)
+
+
+@requires_postgres
+def test_postgres_offsets_table_without_the_record_hash_is_upgraded(make_trade):
+    _, repo = _open_sql(POSTGRES_URL)
+    _truncate_postgres(repo)
+    repo.close()
+    _check_upgrade(POSTGRES_URL, make_trade)
