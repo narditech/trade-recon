@@ -2,7 +2,9 @@
 
 Messages that fail validation go to a dead-letter topic with the error, so a
 bad record never blocks the partition. Offsets are committed only after the
-trade is stored (at-least-once; duplicates are caught by the matcher).
+trade is stored (at-least-once). A redelivered trade hits ``UNIQUE (source,
+trade_ref)`` and is classified ``DUPLICATE``; a redelivered Kafka record whose
+``(topic, partition, offset)`` was already stored is ignored.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ import os
 from pydantic import ValidationError
 
 from .models import Trade
-from .service import ReconService
+from .service import ReconService, service_from_env
 
 log = logging.getLogger("recon.consumer")
 
@@ -31,6 +33,24 @@ def handle_message(service: ReconService, raw: bytes) -> tuple[bool, str | None]
         return False, exc.json()
     service.ingest(trade)
     return True, None
+
+
+def handle_record(
+    service: ReconService,
+    raw: bytes,
+    *,
+    topic: str | None = None,
+    partition: int | None = None,
+    offset: int | None = None,
+) -> tuple[bool, str | None]:
+    """Handle a Kafka record, skipping offsets already stored after a previous commit."""
+    if topic is not None and partition is not None and offset is not None:
+        if service.repo.already_consumed(topic, partition, offset):
+            return True, None
+    ok, error = handle_message(service, raw)
+    if ok and topic is not None and partition is not None and offset is not None:
+        service.repo.mark_consumed(topic, partition, offset)
+    return ok, error
 
 
 async def run(service: ReconService) -> None:  # pragma: no cover - needs a broker
@@ -49,7 +69,13 @@ async def run(service: ReconService) -> None:  # pragma: no cover - needs a brok
     await producer.start()
     try:
         async for msg in consumer:
-            ok, error = handle_message(service, msg.value)
+            ok, error = handle_record(
+                service,
+                msg.value,
+                topic=msg.topic,
+                partition=msg.partition,
+                offset=msg.offset,
+            )
             if not ok:
                 log.warning("invalid trade on %s offset %s", msg.topic, msg.offset)
                 dead_letter = {"topic": msg.topic, "raw": msg.value.decode(errors="replace"), "error": error}
@@ -62,4 +88,4 @@ async def run(service: ReconService) -> None:  # pragma: no cover - needs a brok
 
 if __name__ == "__main__":  # pragma: no cover
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(run(ReconService()))
+    asyncio.run(run(service_from_env()))

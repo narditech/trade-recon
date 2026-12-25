@@ -46,6 +46,57 @@ def _term_mismatches(internal: Trade, external: Trade) -> dict[str, str]:
     return {name: f"internal={ours} external={theirs}" for name, (ours, theirs) in pairs.items() if ours != theirs}
 
 
+def _decimal_text(value: Decimal) -> str:
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def field_discrepancies(stored: Trade, incoming: Trade) -> dict[str, str]:
+    """Fields where a redelivered trade disagrees with the copy already kept.
+
+    ``UNIQUE (source, trade_ref)`` rejects the second insert even when price,
+    quantity or other terms changed. Those differences must stay visible.
+    """
+    pairs: dict[str, tuple[object, object, str, str]] = {
+        "isin": (stored.isin, incoming.isin, stored.isin, incoming.isin),
+        "side": (stored.side, incoming.side, stored.side.value, incoming.side.value),
+        "quantity": (
+            stored.quantity,
+            incoming.quantity,
+            _decimal_text(stored.quantity),
+            _decimal_text(incoming.quantity),
+        ),
+        "price": (stored.price, incoming.price, _decimal_text(stored.price), _decimal_text(incoming.price)),
+        "currency": (stored.currency, incoming.currency, stored.currency, incoming.currency),
+        "counterparty": (stored.counterparty, incoming.counterparty, stored.counterparty, incoming.counterparty),
+        "trade_date": (
+            stored.trade_date,
+            incoming.trade_date,
+            stored.trade_date.isoformat(),
+            incoming.trade_date.isoformat(),
+        ),
+        "settlement_date": (
+            stored.settlement_date,
+            incoming.settlement_date,
+            stored.settlement_date.isoformat(),
+            incoming.settlement_date.isoformat(),
+        ),
+        "executed_at": (
+            stored.executed_at,
+            incoming.executed_at,
+            stored.executed_at.isoformat(),
+            incoming.executed_at.isoformat(),
+        ),
+    }
+    return {
+        name: f"stored={shown_stored} incoming={shown_incoming}"
+        for name, (left, right, shown_stored, shown_incoming) in pairs.items()
+        if left != right
+    }
+
+
 def compare(internal: Trade, external: Trade, tol: Tolerances) -> ReconResult:
     """Compare two trades that were already paired."""
     base = {"internal_ref": internal.trade_ref, "external_ref": external.trade_ref, "isin": internal.isin}
@@ -97,13 +148,14 @@ def reconcile(trades: Iterable[Trade], tol: Tolerances | None = None) -> list[Re
     for t in trades:
         book = internal if t.source is Source.INTERNAL else external
         if t.trade_ref in book:
+            details = {"source": t.source.value, **field_discrepancies(book[t.trade_ref], t)}
             results.append(
                 ReconResult(
                     status=BreakType.DUPLICATE,
                     internal_ref=t.trade_ref if t.source is Source.INTERNAL else None,
                     external_ref=t.trade_ref if t.source is Source.EXTERNAL else None,
                     isin=t.isin,
-                    details={"source": t.source.value},
+                    details=details,
                 )
             )
             continue

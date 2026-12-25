@@ -1,10 +1,12 @@
 import json
+from datetime import date
 
 from fastapi.testclient import TestClient
 
 from recon.api import create_app
-from recon.consumer import handle_message
+from recon.consumer import handle_message, handle_record
 from recon.service import ReconService
+from recon.store import IngestStatus
 
 TRADE = {
     "trade_ref": "T1",
@@ -66,3 +68,29 @@ def test_consumer_rejects_invalid_message_without_ingesting():
     ok, err = handle_message(svc, b'{"trade_ref": "X"}')
     assert not ok and "missing" in err.lower()
     assert svc.audit.store.entries() == []
+
+
+def test_duplicate_ingest_returns_duplicate_status():
+    c = client()
+    first = c.post("/trades", json={**TRADE, "source": "INTERNAL"})
+    second = c.post("/trades", json={**TRADE, "source": "INTERNAL"})
+    other_side = c.post("/trades", json={**TRADE, "source": "EXTERNAL"})
+    assert first.json()["status"] == IngestStatus.ACCEPTED
+    assert second.status_code == 202
+    assert second.json()["status"] == IngestStatus.DUPLICATE
+    assert other_side.json()["status"] == IngestStatus.ACCEPTED
+    summary = c.post("/recon/2026-11-26").json()["summary"]
+    assert summary["DUPLICATE"] == 1
+    assert summary["MATCHED"] == 1
+
+
+def test_handle_record_skips_already_consumed_offset():
+    svc = ReconService()
+    raw = json.dumps({**TRADE, "source": "EXTERNAL"}).encode()
+    ok, err = handle_record(svc, raw, topic="trades.external", partition=0, offset=7)
+    assert ok and err is None
+    ok, err = handle_record(svc, raw, topic="trades.external", partition=0, offset=7)
+    assert ok and err is None
+    trade_date = date(2026, 11, 26)
+    assert len(svc.repo.by_trade_date(trade_date)) == 1
+    assert svc.repo.duplicates_by_trade_date(trade_date) == []

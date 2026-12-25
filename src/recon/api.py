@@ -8,11 +8,12 @@ from fastapi import FastAPI, HTTPException
 
 from .matching import summarize
 from .models import ReconResult, Trade
-from .service import ReconService
+from .service import ReconService, service_from_env
+from .store import IngestStatus, duplicate_details
 
 
 def create_app(service: ReconService | None = None) -> FastAPI:
-    svc = service or ReconService()
+    svc = service or service_from_env()
     app = FastAPI(title="trade-recon", version="0.1.0")
     app.state.service = svc
 
@@ -21,9 +22,13 @@ def create_app(service: ReconService | None = None) -> FastAPI:
         return {"status": "ok"}
 
     @app.post("/trades", status_code=202)
-    def ingest(trade: Trade) -> dict[str, str]:
-        svc.ingest(trade)
-        return {"accepted": trade.trade_ref}
+    def ingest(trade: Trade) -> dict[str, object]:
+        status = svc.ingest(trade)
+        body: dict[str, object] = {"accepted": trade.trade_ref, "status": status.value}
+        if status is IngestStatus.DUPLICATE:
+            stored = svc.repo.get(trade.source, trade.trade_ref)
+            body["details"] = duplicate_details(trade, stored)
+        return body
 
     @app.post("/recon/{trade_date}")
     def run(trade_date: date) -> dict[str, object]:
