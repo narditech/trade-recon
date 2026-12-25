@@ -94,3 +94,16 @@ def test_handle_record_skips_already_consumed_offset():
     trade_date = date(2026, 11, 26)
     assert len(svc.repo.by_trade_date(trade_date)) == 1
     assert svc.repo.duplicates_by_trade_date(trade_date) == []
+
+
+def test_new_cluster_reusing_an_offset_does_not_lose_the_trade():
+    """A new or recreated Kafka cluster starts again at offset 0. Against a database that
+    remembers the old one, its first trades must be stored, not taken for redeliveries."""
+    svc = ReconService()
+    where = {"topic": "trades.internal", "partition": 0, "offset": 0}
+    old = json.dumps({**TRADE, "source": "INTERNAL", "trade_ref": "OLD-CLUSTER"}).encode()
+    new = json.dumps({**TRADE, "source": "INTERNAL", "trade_ref": "NEW-CLUSTER"}).encode()
+    assert handle_record(svc, old, **where) == (True, None)
+    assert handle_record(svc, new, **where) == (True, None)
+    stored = {t.trade_ref for t in svc.repo.by_trade_date(date(2026, 11, 26))}
+    assert stored == {"OLD-CLUSTER", "NEW-CLUSTER"}

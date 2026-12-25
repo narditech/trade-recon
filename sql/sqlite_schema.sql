@@ -1,5 +1,5 @@
 -- SQLite equivalent of 001_schema.sql for local files and CI durability tests.
--- Same uniqueness rules: UNIQUE (source, trade_ref) and UNIQUE (topic, partition, offset).
+-- Same uniqueness rules: UNIQUE (source, trade_ref) and UNIQUE (topic, partition, offset, payload_sha256).
 -- Decimals are stored as TEXT so a round trip does not go through binary float.
 
 CREATE TABLE IF NOT EXISTS trades (
@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS consumed_offsets (
     topic           TEXT        NOT NULL,
     partition       INTEGER     NOT NULL,
     "offset"        INTEGER     NOT NULL,
+    payload_sha256  TEXT        NOT NULL DEFAULT '',
     consumed_at     TEXT        NOT NULL DEFAULT (datetime('now')),
-    UNIQUE (topic, partition, "offset")
+    UNIQUE (topic, partition, "offset", payload_sha256)
 );

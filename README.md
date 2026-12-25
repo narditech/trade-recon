@@ -65,8 +65,8 @@ Storage sits behind `TradeRepository` (`src/recon/store.py`). The in-memory adap
 Restart-safe `DUPLICATE` detection is the database constraint, not a process-local set:
 
 ```sql
-UNIQUE (source, trade_ref)                 -- ingested trades
-UNIQUE (topic, partition, "offset")        -- Kafka consumer idempotency
+UNIQUE (source, trade_ref)                              -- ingested trades
+UNIQUE (topic, partition, "offset", payload_sha256)     -- Kafka consumer idempotency
 ```
 
 Uniqueness is `(source, trade_ref)`, not `trade_ref` alone. A booking and a confirmation may share a reference; that is the normal match. The same side sending the same reference twice is a duplicate.
@@ -75,7 +75,11 @@ When a redelivered trade hits `UNIQUE (source, trade_ref)`, the adapter catches 
 
 A redelivery is not always a byte-for-byte copy. The same `(source, trade_ref)` can arrive again with a different price, quantity or other terms. That second payload is stored in `trade_duplicates`, compared with the persisted original, and the differing fields are written into the `DUPLICATE` details and the `trade.duplicate` audit event (`stored=… incoming=…`). The original booking is left unchanged. Nothing about the conflict is dropped.
 
-The consumer stores the trade and its Kafka offset in one transaction. If the process dies before that commit, neither exists and the redelivered record is processed as new; after it, the record is ignored. Each process uses one database connection, and a lock serializes the API's worker threads on it.
+The consumer stores the trade and its Kafka offset in one transaction. If the process dies before that commit, neither exists and the redelivered record is processed as new; after it, the record is ignored.
+
+A record counts as redelivered only when both its position and its bytes were stored before. A new Kafka cluster, or a recreated topic, starts again at offset 0, so checking the position alone against a database that remembers the old one would skip new trades with no error. With the hash in the key they are stored, and a record copied from the old cluster is either ignored or classified `DUPLICATE`. A database created before the hash existed is upgraded when the process starts. Its old rows keep an empty hash that matches nothing, so a record redelivered across that upgrade shows up as `DUPLICATE` instead of being ignored.
+
+Each process uses one database connection, and a lock serializes the API's worker threads on it.
 
 The matcher itself still takes an iterable of `Trade` objects and has no database driver. When it sees a repeated reference in that iterable, it records the same field discrepancies. Duplicate rows kept by the store are appended as `DUPLICATE` results after `reconcile()`.
 

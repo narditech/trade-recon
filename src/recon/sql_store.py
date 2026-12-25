@@ -24,7 +24,7 @@ _TRADE_COLUMNS = (
     "source, trade_ref, isin, side, quantity, price, currency, counterparty, trade_date, settlement_date, executed_at"
 )
 
-_INSERT_OFFSET = 'INSERT INTO consumed_offsets (topic, partition, "offset") VALUES (?, ?, ?)'
+_INSERT_OFFSET = 'INSERT INTO consumed_offsets (topic, partition, "offset", payload_sha256) VALUES (?, ?, ?, ?)'
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -64,8 +64,9 @@ CREATE TABLE IF NOT EXISTS consumed_offsets (
     topic           TEXT        NOT NULL,
     partition       INTEGER     NOT NULL,
     "offset"        INTEGER     NOT NULL,
+    payload_sha256  TEXT        NOT NULL DEFAULT '',
     consumed_at     TEXT        NOT NULL DEFAULT (datetime('now')),
-    UNIQUE (topic, partition, "offset")
+    UNIQUE (topic, partition, "offset", payload_sha256)
 );
 """
 
@@ -107,10 +108,22 @@ CREATE TABLE IF NOT EXISTS consumed_offsets (
     topic           TEXT        NOT NULL,
     partition       INTEGER     NOT NULL,
     "offset"        BIGINT      NOT NULL,
+    payload_sha256  TEXT        NOT NULL DEFAULT '',
     consumed_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (topic, partition, "offset")
+    UNIQUE (topic, partition, "offset", payload_sha256)
 );
 """
+
+# Databases created before payload_sha256 keep the old table, because of IF NOT
+# EXISTS. Their rows get an empty hash, which matches no record: a redelivery
+# from before the upgrade is reported as DUPLICATE, and no new trade is skipped.
+_UPGRADE_SQLITE_OFFSETS = (
+    "ALTER TABLE consumed_offsets RENAME TO consumed_offsets_before_hash",
+    SQLITE_SCHEMA[SQLITE_SCHEMA.index("CREATE TABLE IF NOT EXISTS consumed_offsets") :],
+    'INSERT INTO consumed_offsets (topic, partition, "offset", consumed_at) '
+    'SELECT topic, partition, "offset", consumed_at FROM consumed_offsets_before_hash',
+    "DROP TABLE consumed_offsets_before_hash",
+)
 
 
 def is_unique_violation(exc: BaseException) -> bool:
@@ -295,6 +308,8 @@ class SqlTradeRepository:
             with self._lock:
                 self._conn.executescript(SQLITE_SCHEMA)
                 self._conn.commit()
+                if not self._offsets_have_hash():
+                    self._upgrade_sqlite_offsets()
             return
         with self._transaction():
             for statement in POSTGRES_SCHEMA.split(";"):
@@ -309,6 +324,37 @@ class SqlTradeRepository:
             ).fetchone()
             if has_unique is None:
                 self._execute("ALTER TABLE trades ADD UNIQUE (source, trade_ref)")
+            if not self._offsets_have_hash():
+                self._upgrade_postgres_offsets()
+
+    def _offsets_have_hash(self) -> bool:
+        if self.dialect == "sqlite":
+            columns = self._execute("SELECT name FROM pragma_table_info('consumed_offsets')").fetchall()
+            return any(row["name"] == "payload_sha256" for row in columns)
+        found = self._execute(
+            "SELECT 1 FROM pg_attribute WHERE attrelid = 'consumed_offsets'::regclass AND attname = 'payload_sha256'"
+        ).fetchone()
+        return found is not None
+
+    def _upgrade_sqlite_offsets(self) -> None:
+        # SQLite cannot drop a UNIQUE constraint, so the table is rebuilt.
+        with self._transaction():
+            self._execute("BEGIN IMMEDIATE")
+            if not self._offsets_have_hash():  # another process may have done it while we waited
+                for statement in _UPGRADE_SQLITE_OFFSETS:
+                    self._execute(statement)
+
+    def _upgrade_postgres_offsets(self) -> None:
+        self._execute("LOCK TABLE consumed_offsets IN ACCESS EXCLUSIVE MODE")
+        if self._offsets_have_hash():  # the API and the consumer may start together
+            return
+        self._execute("ALTER TABLE consumed_offsets ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT ''")
+        old = self._execute(
+            "SELECT conname FROM pg_constraint WHERE conrelid = 'consumed_offsets'::regclass AND contype = 'u'"
+        ).fetchall()
+        for row in old:
+            self._execute(f'ALTER TABLE consumed_offsets DROP CONSTRAINT "{row["conname"]}"')
+        self._execute('ALTER TABLE consumed_offsets ADD UNIQUE (topic, partition, "offset", payload_sha256)')
 
     def add(self, trade: Trade, offset: KafkaOffset | None = None) -> IngestStatus:
         values = f"({_TRADE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -349,10 +395,11 @@ class SqlTradeRepository:
         date_param: Any = trade_date.isoformat() if self.dialect == "sqlite" else trade_date
         return [_row_to_trade(row) for row in self._query(sql, (date_param,))]
 
-    def already_consumed(self, topic: str, partition: int, offset: int) -> bool:
+    def already_consumed(self, at: KafkaOffset) -> bool:
         return bool(
             self._query(
-                'SELECT 1 FROM consumed_offsets WHERE topic = ? AND partition = ? AND "offset" = ?',
-                (topic, partition, offset),
+                "SELECT 1 FROM consumed_offsets "
+                'WHERE topic = ? AND partition = ? AND "offset" = ? AND payload_sha256 = ?',
+                at,
             )
         )
