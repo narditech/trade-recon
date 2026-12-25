@@ -82,6 +82,13 @@ def test_duplicates_are_flagged_not_double_matched(make_trade):
     assert statuses(results) == [BreakType.DUPLICATE, BreakType.MATCHED]
 
 
+def test_duplicate_with_different_price_records_the_discrepancy(make_trade):
+    results = reconcile([make_trade(), make_trade(price=Decimal("190.00")), make_trade(source=Source.EXTERNAL)])
+    duplicate = next(r for r in results if r.status is BreakType.DUPLICATE)
+    assert duplicate.details["price"] == "stored=189.25 incoming=190"
+    assert duplicate.details["source"] == "INTERNAL"
+
+
 def test_every_trade_accounted_for(make_trade):
     trades = [make_trade(ref=f"I{i}") for i in range(5)] + [
         make_trade(source=Source.EXTERNAL, ref=f"E{i}", quantity=Decimal(100 + i)) for i in range(3)

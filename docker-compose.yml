@@ -21,19 +21,28 @@ services:
     ports: ["5432:5432"]
     volumes:
       - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U recon -d recon"]
+      interval: 5s
+      retries: 20
 
   api:
     build: .
     ports: ["8000:8000"]
     environment:
       DATABASE_URL: postgresql://recon:recon@postgres:5432/recon
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   consumer:
     build: .
     command: ["python", "-m", "recon.consumer"]
     environment:
       KAFKA_BOOTSTRAP: redpanda:9092
+      DATABASE_URL: postgresql://recon:recon@postgres:5432/recon
     depends_on:
       redpanda:
+        condition: service_healthy
+      postgres:
         condition: service_healthy

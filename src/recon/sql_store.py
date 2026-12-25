@@ -1,0 +1,329 @@
+"""SQL persistence adapter: SQLite for local/CI files, PostgreSQL for shared storage.
+
+Restart-safe duplicate detection is the database ``UNIQUE (source, trade_ref)``
+constraint. A unique violation is classified as ``DUPLICATE``; it is not raised
+to the caller and the original row is left untouched so matching cannot double-count.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from .models import Side, Source, Trade
+from .store import IngestStatus
+
+_TRADE_COLUMNS = (
+    "source, trade_ref, isin, side, quantity, price, currency, counterparty, trade_date, settlement_date, executed_at"
+)
+
+SQLITE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trades (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    source          TEXT        NOT NULL CHECK (source IN ('INTERNAL', 'EXTERNAL')),
+    trade_ref       TEXT        NOT NULL,
+    isin            TEXT        NOT NULL,
+    side            TEXT        NOT NULL CHECK (side IN ('BUY', 'SELL')),
+    quantity        TEXT        NOT NULL,
+    price           TEXT        NOT NULL,
+    currency        TEXT        NOT NULL,
+    counterparty    TEXT        NOT NULL,
+    trade_date      TEXT        NOT NULL,
+    settlement_date TEXT        NOT NULL,
+    executed_at     TEXT        NOT NULL,
+    received_at     TEXT        NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (source, trade_ref)
+);
+CREATE INDEX IF NOT EXISTS trades_by_date ON trades (trade_date, source);
+CREATE TABLE IF NOT EXISTS trade_duplicates (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    source          TEXT        NOT NULL CHECK (source IN ('INTERNAL', 'EXTERNAL')),
+    trade_ref       TEXT        NOT NULL,
+    isin            TEXT        NOT NULL,
+    side            TEXT        NOT NULL CHECK (side IN ('BUY', 'SELL')),
+    quantity        TEXT        NOT NULL,
+    price           TEXT        NOT NULL,
+    currency        TEXT        NOT NULL,
+    counterparty    TEXT        NOT NULL,
+    trade_date      TEXT        NOT NULL,
+    settlement_date TEXT        NOT NULL,
+    executed_at     TEXT        NOT NULL,
+    received_at     TEXT        NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS trade_duplicates_by_date ON trade_duplicates (trade_date, source);
+CREATE TABLE IF NOT EXISTS consumed_offsets (
+    topic           TEXT        NOT NULL,
+    partition       INTEGER     NOT NULL,
+    "offset"        INTEGER     NOT NULL,
+    consumed_at     TEXT        NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (topic, partition, "offset")
+);
+"""
+
+POSTGRES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trades (
+    id              BIGSERIAL PRIMARY KEY,
+    source          TEXT        NOT NULL CHECK (source IN ('INTERNAL', 'EXTERNAL')),
+    trade_ref       TEXT        NOT NULL,
+    isin            CHAR(12)    NOT NULL,
+    side            TEXT        NOT NULL CHECK (side IN ('BUY', 'SELL')),
+    quantity        NUMERIC(28, 8) NOT NULL CHECK (quantity > 0),
+    price           NUMERIC(28, 10) NOT NULL CHECK (price > 0),
+    currency        CHAR(3)     NOT NULL,
+    counterparty    TEXT        NOT NULL,
+    trade_date      DATE        NOT NULL,
+    settlement_date DATE        NOT NULL,
+    executed_at     TIMESTAMPTZ NOT NULL,
+    received_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (source, trade_ref)
+);
+CREATE INDEX IF NOT EXISTS trades_by_date ON trades (trade_date, source);
+CREATE TABLE IF NOT EXISTS trade_duplicates (
+    id              BIGSERIAL PRIMARY KEY,
+    source          TEXT        NOT NULL CHECK (source IN ('INTERNAL', 'EXTERNAL')),
+    trade_ref       TEXT        NOT NULL,
+    isin            CHAR(12)    NOT NULL,
+    side            TEXT        NOT NULL CHECK (side IN ('BUY', 'SELL')),
+    quantity        NUMERIC(28, 8) NOT NULL CHECK (quantity > 0),
+    price           NUMERIC(28, 10) NOT NULL CHECK (price > 0),
+    currency        CHAR(3)     NOT NULL,
+    counterparty    TEXT        NOT NULL,
+    trade_date      DATE        NOT NULL,
+    settlement_date DATE        NOT NULL,
+    executed_at     TIMESTAMPTZ NOT NULL,
+    received_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS trade_duplicates_by_date ON trade_duplicates (trade_date, source);
+CREATE TABLE IF NOT EXISTS consumed_offsets (
+    topic           TEXT        NOT NULL,
+    partition       INTEGER     NOT NULL,
+    "offset"        BIGINT      NOT NULL,
+    consumed_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (topic, partition, "offset")
+);
+"""
+
+
+def is_unique_violation(exc: BaseException) -> bool:
+    """True for SQLite UNIQUE failures and PostgreSQL SQLSTATE 23505."""
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    if sqlstate == "23505":
+        return True
+    if isinstance(exc, sqlite3.IntegrityError):
+        message = str(exc).upper()
+        return "UNIQUE" in message
+    cause = getattr(exc, "__cause__", None)
+    if cause is not None and cause is not exc:
+        return is_unique_violation(cause)
+    return False
+
+
+def parse_database_url(url: str) -> tuple[str, str]:
+    """Return ``(dialect, target)`` for ``sqlite:///`` or ``postgresql://`` URLs."""
+    raw = url.strip()
+    if raw.startswith("sqlite:///"):
+        path = raw[len("sqlite:///") :]
+        if path == ":memory:":
+            return "sqlite", ":memory:"
+        if path.startswith("/"):
+            return "sqlite", path
+        return "sqlite", path
+    parsed = urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme in {"postgres", "postgresql"}:
+        return "postgresql", raw.replace("postgres://", "postgresql://", 1)
+    raise ValueError(f"unsupported DATABASE_URL scheme: {url!r}")
+
+
+def _sqlite_path(target: str) -> str:
+    if target == ":memory:":
+        return ":memory:"
+    path = Path(unquote(target))
+    if path.parent and str(path.parent) not in {".", ""}:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    return str(path)
+
+
+def _as_date(value: Any) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    return date.fromisoformat(str(value)[:10])
+
+
+def _as_datetime(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+    text = str(value).replace("Z", "+00:00")
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _row_to_trade(row: Any) -> Trade:
+    mapping = row if isinstance(row, dict) else dict(row)
+    return Trade(
+        source=Source(mapping["source"]),
+        trade_ref=mapping["trade_ref"],
+        isin=str(mapping["isin"]).strip(),
+        side=Side(mapping["side"]),
+        quantity=Decimal(str(mapping["quantity"])),
+        price=Decimal(str(mapping["price"])),
+        currency=str(mapping["currency"]).strip(),
+        counterparty=mapping["counterparty"],
+        trade_date=_as_date(mapping["trade_date"]),
+        settlement_date=_as_date(mapping["settlement_date"]),
+        executed_at=_as_datetime(mapping["executed_at"]),
+    )
+
+
+def _trade_params(trade: Trade) -> tuple[Any, ...]:
+    return (
+        trade.source.value,
+        trade.trade_ref,
+        trade.isin,
+        trade.side.value,
+        str(trade.quantity),
+        str(trade.price),
+        trade.currency,
+        trade.counterparty,
+        trade.trade_date.isoformat(),
+        trade.settlement_date.isoformat(),
+        trade.executed_at.astimezone(UTC).isoformat(),
+    )
+
+
+class SqlTradeRepository:
+    """DB-API store that treats a unique violation as ``DUPLICATE``."""
+
+    def __init__(self, connection: Any, dialect: str) -> None:
+        self._conn = connection
+        self.dialect = dialect
+        self._apply_schema()
+
+    @classmethod
+    def from_url(cls, url: str) -> SqlTradeRepository:
+        dialect, target = parse_database_url(url)
+        if dialect == "sqlite":
+            conn = sqlite3.connect(_sqlite_path(target), check_same_thread=False, timeout=30)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA busy_timeout = 30000")
+            return cls(conn, dialect)
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
+        except ImportError as exc:  # pragma: no cover - optional extra, exercised when installed
+            raise RuntimeError(
+                "postgresql:// DATABASE_URL requires psycopg; pip install 'trade-recon[postgres]'"
+            ) from exc
+        conn = psycopg.connect(target, row_factory=dict_row)
+        conn.autocommit = True
+        return cls(conn, dialect)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def _placeholder(self) -> str:
+        return "?" if self.dialect == "sqlite" else "%s"
+
+    def _q(self, sql: str) -> str:
+        if self.dialect == "sqlite":
+            return sql
+        return sql.replace("?", "%s")
+
+    def _execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        cur = self._conn.cursor()
+        cur.execute(self._q(sql), params)
+        return cur
+
+    def _apply_schema(self) -> None:
+        script = SQLITE_SCHEMA if self.dialect == "sqlite" else POSTGRES_SCHEMA
+        if self.dialect == "sqlite":
+            self._conn.executescript(script)
+            self._conn.commit()
+            return
+        with self._conn.cursor() as cur:
+            for statement in script.split(";"):
+                stmt = statement.strip()
+                if stmt:
+                    cur.execute(stmt)
+
+    def add(self, trade: Trade) -> IngestStatus:
+        insert = f"INSERT INTO trades ({_TRADE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        try:
+            self._execute(insert, _trade_params(trade))
+            if self.dialect == "sqlite":
+                self._conn.commit()
+            return IngestStatus.ACCEPTED
+        except Exception as exc:
+            if not is_unique_violation(exc):
+                raise
+            if self.dialect == "sqlite":
+                self._conn.rollback()
+            dup = f"INSERT INTO trade_duplicates ({_TRADE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            self._execute(dup, _trade_params(trade))
+            if self.dialect == "sqlite":
+                self._conn.commit()
+            return IngestStatus.DUPLICATE
+
+    def get(self, source: Source, trade_ref: str) -> Trade | None:
+        cur = self._execute(
+            f"SELECT {_TRADE_COLUMNS} FROM trades WHERE source = ? AND trade_ref = ?",
+            (source.value, trade_ref),
+        )
+        row = cur.fetchone()
+        return _row_to_trade(row) if row is not None else None
+
+    def by_trade_date(self, trade_date: date) -> list[Trade]:
+        return self._load("trades", trade_date)
+
+    def duplicates_by_trade_date(self, trade_date: date) -> list[Trade]:
+        # A conflicting redelivery may carry a different trade_date; still surface
+        # it on the original day's reconciliation so the discrepancy is not hidden.
+        cols = ", ".join(f"d.{name.strip()}" for name in _TRADE_COLUMNS.split(","))
+        date_param: Any = trade_date.isoformat() if self.dialect == "sqlite" else trade_date
+        cur = self._execute(
+            f"SELECT {cols} FROM trade_duplicates d "
+            "JOIN trades t ON t.source = d.source AND t.trade_ref = d.trade_ref "
+            "WHERE d.trade_date = ? OR t.trade_date = ? ORDER BY d.id",
+            (date_param, date_param),
+        )
+        return [_row_to_trade(row) for row in cur.fetchall()]
+
+    def _load(self, table: str, trade_date: date) -> list[Trade]:
+        sql = f"SELECT {_TRADE_COLUMNS} FROM {table} WHERE trade_date = ? ORDER BY id"
+        date_param: Any = trade_date.isoformat() if self.dialect == "sqlite" else trade_date
+        cur = self._execute(sql, (date_param,))
+        rows = cur.fetchall()
+        return [_row_to_trade(row) for row in rows]
+
+    def already_consumed(self, topic: str, partition: int, offset: int) -> bool:
+        cur = self._execute(
+            'SELECT 1 FROM consumed_offsets WHERE topic = ? AND partition = ? AND "offset" = ?',
+            (topic, partition, offset),
+        )
+        return cur.fetchone() is not None
+
+    def mark_consumed(self, topic: str, partition: int, offset: int) -> bool:
+        try:
+            self._execute(
+                'INSERT INTO consumed_offsets (topic, partition, "offset") VALUES (?, ?, ?)',
+                (topic, partition, offset),
+            )
+            if self.dialect == "sqlite":
+                self._conn.commit()
+            return True
+        except Exception as exc:
+            if not is_unique_violation(exc):
+                raise
+            if self.dialect == "sqlite":
+                self._conn.rollback()
+            return False

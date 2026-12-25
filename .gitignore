@@ -6,3 +6,7 @@ __pycache__/
 .terraform/
 *.tfstate*
 .venv/
+*.db
+*.db-wal
+*.db-shm
+
